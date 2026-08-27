@@ -46,8 +46,11 @@ const issues = [
 const navItems = [
   { label: 'Overview', icon: LayoutDashboard },
   { label: 'Datasets', icon: Database },
+  { label: 'Explorer', icon: Table2 },
+  { label: 'AI Analysis', icon: Sparkles },
   { label: 'Cleaning plans', icon: WandSparkles },
   { label: 'Versions', icon: GitBranch },
+  { label: 'Reports', icon: FileCheck2 },
   { label: 'Activity log', icon: History },
 ]
 
@@ -62,6 +65,7 @@ export default function Page() {
   const [activeNav, setActiveNav] = useState('Overview')
   const [isUploadOpen, setIsUploadOpen] = useState(false)
   const [isAnalyzing, setIsAnalyzing] = useState(false)
+  const [isDemo, setIsDemo] = useState(false)
   const [planApplied, setPlanApplied] = useState(false)
   const [selectedRows, setSelectedRows] = useState<string[]>([])
   const [toast, setToast] = useState('')
@@ -71,7 +75,7 @@ export default function Page() {
     window.setTimeout(() => setToast(''), 2600)
   }
 
-  const score = planApplied ? 98 : 94
+  const score = isDemo ? (planApplied ? 91 : 43) : (planApplied ? 98 : 94)
   const selectedAll = selectedRows.length === rows.length
   const selectedLabel = useMemo(() => selectedRows.length ? `${selectedRows.length} selected` : 'Select rows', [selectedRows.length])
 
@@ -82,6 +86,12 @@ export default function Page() {
       setIsAnalyzing(false)
       notify('Analysis complete — 299 issues found')
     }, 1800)
+  }
+
+  const loadDemo = () => {
+    setIsDemo(true)
+    setPlanApplied(false)
+    notify('Demo dataset loaded — 9 issues ready to explore')
   }
 
   const toggleAll = () => setSelectedRows(selectedAll ? [] : rows.map((row) => row[0]))
@@ -111,7 +121,7 @@ export default function Page() {
           <header className="flex h-16 items-center justify-between border-b border-border bg-background/80 px-5 backdrop-blur-xl lg:px-8"><div className="flex items-center gap-3"><div className="brand-mark lg:hidden"><Sparkles className="size-4" /></div><span className="font-mono text-xs text-muted-foreground">Workspace /</span><span className="text-xs font-medium">{activeNav}</span></div><div className="flex items-center gap-2"><button className="icon-button hidden sm:inline-flex" onClick={() => notify('Search is ready')} aria-label="Search"><Search className="size-4" /></button><button className="icon-button" onClick={() => notify('No new notifications')} aria-label="Notifications"><Bell className="size-4" /></button><button className="button-primary" onClick={() => setIsUploadOpen(true)}><Plus className="size-4" /> <span className="hidden sm:inline">New dataset</span></button></div></header>
 
           <div className="mx-auto max-w-[1440px] px-5 py-7 lg:px-8 lg:py-9">
-            <div className="mb-8 flex flex-col justify-between gap-5 md:flex-row md:items-end"><div><div className="mb-3 flex items-center gap-2"><span className="eyebrow">Overview</span><span className="status-pill"><span className="size-1.5 rounded-full bg-lime" />All systems operational</span></div><h1 className="text-balance text-3xl font-semibold tracking-[-0.04em] sm:text-4xl">Good morning, Jordan<span className="text-cyan">.</span></h1><p className="mt-2 max-w-xl text-sm leading-6 text-muted-foreground">Your data workspace is looking healthy. Review the latest quality report or keep refining your customer dataset.</p></div><div className="flex items-center gap-2"><button className="button-secondary" onClick={() => notify('Report exported as PDF')}><ArrowDownToLine className="size-4" />Export report</button><button className="button-primary" onClick={runAnalysis} disabled={isAnalyzing}>{isAnalyzing ? <RefreshCw className="size-4 animate-spin" /> : <Play className="size-4" />}{isAnalyzing ? 'Analyzing' : 'Run analysis'}</button></div></div>
+            <div className="mb-8 flex flex-col justify-between gap-5 md:flex-row md:items-end"><div><div className="mb-3 flex items-center gap-2"><span className="eyebrow">Overview</span><span className="status-pill"><span className="size-1.5 rounded-full bg-lime" />All systems operational</span></div><h1 className="text-balance text-3xl font-semibold tracking-[-0.04em] sm:text-4xl">Good morning, Jordan<span className="text-cyan">.</span></h1><p className="mt-2 max-w-xl text-sm leading-6 text-muted-foreground">Your data workspace is looking healthy. Review the latest quality report or keep refining your customer dataset.</p></div><div className="flex items-center gap-2"><button className="button-secondary" onClick={loadDemo}><Sparkles className="size-4" />Try demo dataset</button><button className="button-secondary" onClick={() => notify('Report exported as PDF')}><ArrowDownToLine className="size-4" />Export report</button><button className="button-primary" onClick={runAnalysis} disabled={isAnalyzing}>{isAnalyzing ? <RefreshCw className="size-4 animate-spin" /> : <Play className="size-4" />}{isAnalyzing ? 'Analyzing' : 'Run analysis'}</button></div></div>
 
             <div className="hero-grid mb-5"><div className="panel hero-panel"><div className="flex items-start justify-between"><div><div className="mb-2 flex items-center gap-2"><Database className="size-4 text-cyan" /><span className="font-mono text-[11px] uppercase tracking-[0.18em] text-muted-foreground">Active dataset</span></div><h2 className="text-xl font-semibold tracking-tight">customers_q3.csv</h2><p className="mt-1 text-xs text-muted-foreground">Uploaded Aug 21, 2026 · 18.4 MB · 24,891 rows</p></div><button className="icon-button" onClick={() => notify('Dataset actions opened')} aria-label="More dataset actions"><MoreHorizontal className="size-4" /></button></div><div className="mt-8 flex flex-col gap-7 sm:flex-row sm:items-end sm:justify-between"><div><p className="mb-2 font-mono text-[10px] uppercase tracking-widest text-muted-foreground">Quality score</p><div className="flex items-baseline gap-3"><span className="score-number">{score}</span><span className="text-lg text-muted-foreground">/ 100</span><span className="score-change"><ArrowUpRight className="size-3" /> +6.2%</span></div><p className="mt-2 text-xs text-muted-foreground">Excellent — ready for production use</p></div><div className="score-ring" style={{ '--score': `${score * 3.6}deg` } as React.CSSProperties}><div className="score-ring-inner"><span className="font-mono text-[10px] text-muted-foreground">SCORE</span><span className="text-2xl font-semibold">{score}</span></div></div></div></div><div className="panel flex flex-col justify-between"><div className="flex items-start justify-between"><div><p className="eyebrow">Last analysis</p><p className="mt-2 text-lg font-semibold tracking-tight">18 min ago</p></div><div className="metric-icon"><Activity className="size-4" /></div></div><div className="mt-6"><div className="flex items-center justify-between text-xs"><span className="text-muted-foreground">Rows analyzed</span><span className="font-mono">24,891</span></div><div className="mt-2 h-1 overflow-hidden rounded-full bg-muted"><div className="h-full w-full rounded-full bg-cyan" /></div><div className="mt-2 flex justify-between font-mono text-[10px] text-muted-foreground"><span>Processing time</span><span>2m 14s</span></div></div></div></div>
 
