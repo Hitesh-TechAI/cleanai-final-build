@@ -108,5 +108,12 @@ button:disabled { cursor: not-allowed; opacity: .5; }
 .upload-modal { @apply w-full max-w-md rounded-2xl border border-border bg-card p-6 shadow-2xl; }
 .dropzone { @apply mt-6 flex w-full flex-col items-center rounded-xl border border-dashed border-muted-foreground/40 bg-muted/20 px-5 py-10 transition hover:border-primary hover:bg-accent; }
 .toast { @apply fixed bottom-5 left-1/2 z-50 flex -translate-x-1/2 items-center gap-2 rounded-lg border border-border bg-popover px-4 py-3 text-xs text-foreground shadow-2xl; }
+.dataset-search { @apply w-32 rounded-lg border border-border bg-background px-3 py-2 text-xs text-foreground outline-none placeholder:text-muted-foreground focus:border-primary sm:w-44; }
+.operation-card { @apply flex min-h-28 cursor-pointer items-start gap-3 rounded-lg border border-border bg-muted/20 p-4 transition hover:border-primary/60; }
+.operation-card > input { @apply mt-1 size-4 accent-cyan-300; }
+.operation-card strong { @apply block text-xs font-medium; }
+.operation-card small { @apply mt-2 block text-[11px] leading-5 text-muted-foreground; }
+.operation-card select { @apply mt-3 w-full rounded-md border border-border bg-background px-2 py-1.5 text-xs text-foreground outline-none focus:border-primary; }
+.dropzone-active { @apply border-primary bg-accent; }
 
 @media (max-width: 640px) { .score-number { font-size: 3.5rem; } .issue-donut { size: 7rem; } .panel-header { gap: .75rem; } }
