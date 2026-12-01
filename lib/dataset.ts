@@ -1,5 +1,6 @@
 import Papa from 'papaparse'
 import * as XLSX from 'xlsx'
+import { applyDataTransformations } from './transformations'
 
 export type CellValue = string | number | boolean | Date | null
 export type DatasetRow = Record<string, CellValue>
@@ -32,6 +33,9 @@ export type CleaningMode = 'automatic' | 'manual' | 'hybrid'
 export type MissingStrategy = 'median' | 'mean' | 'mode' | 'custom' | 'forward' | 'backward' | 'interpolate' | 'drop-rows' | 'leave'
 export type OutlierMethod = 'iqr' | 'zscore'
 export type OutlierAction = 'cap' | 'remove' | 'median' | 'leave'
+export type TransformType = 'keep' | 'text' | 'number' | 'boolean' | 'date'
+export type TextCase = 'none' | 'upper' | 'lower' | 'title'
+export type DataFilterOperator = 'contains' | 'equals' | 'not-equals' | 'greater-than' | 'less-than' | 'is-empty' | 'not-empty'
 export type ColumnCleaningConfig = {
   enabled: boolean
   missing: MissingStrategy
@@ -41,23 +45,52 @@ export type ColumnCleaningConfig = {
   iqrMultiplier: number
   zscoreThreshold: number
   outlierAction: OutlierAction
+  text: { trim: boolean; collapseSpaces: boolean; case: TextCase; removeSpecialCharacters: boolean; findText: string; replaceText: string; removeEmptyStrings: boolean }
+  convertTo: TransformType
+  renameTo: string
+  remove: boolean
+  splitDelimiter: string
 }
 export type CleaningOptions = {
   mode: CleaningMode
   columns: Record<string, ColumnCleaningConfig>
   duplicates: { enabled: boolean; columns: string[]; keep: 'first' | 'last' }
+  merge: { columns: string[]; delimiter: string; name: string; removeSources: boolean }
+  removeEmptyRows: boolean
+  removeEmptyColumns: boolean
+  missingColumnThreshold: number | null
+  filter: { enabled: boolean; column: string | null; operator: DataFilterOperator; value: string }
+  sort: { column: string | null; direction: 'asc' | 'desc' }
+  columnOrder: string[]
 }
 export type CleaningResult = {
+  columns: string[]
   rows: DatasetRow[]
   missingResolved: number
   duplicatesRemoved: number
   outliersTreated: number
   modifiedCells: number
   rowsRemoved: number
+  rowsFiltered: number
+  columnsRemoved: number
+  columnsAdded: number
+  invalidValues: number
+  affectedColumns: string[]
 }
 
 const isMissing = (value: CellValue | undefined) => value === null || value === undefined || (typeof value === 'string' && value.trim() === '')
 const numberValue = (value: CellValue | undefined) => typeof value === 'number' && Number.isFinite(value) ? value : typeof value === 'string' && value.trim() !== '' && Number.isFinite(Number(value)) ? Number(value) : null
+const isValidIsoDate = (value: string) => {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value.trim())
+  if (!match) return false
+  const year = Number(match[1])
+  const month = Number(match[2])
+  const day = Number(match[3])
+  const date = new Date(0)
+  date.setUTCFullYear(year, month - 1, day)
+  date.setUTCHours(0, 0, 0, 0)
+  return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day
+}
 const round = (value: number) => Math.round(value * 100) / 100
 
 function normalizeRows(rows: Record<string, unknown>[]): { columns: string[]; rows: DatasetRow[] } {
@@ -181,7 +214,7 @@ export function analyzeDataset(dataset: Pick<Dataset, 'columns' | 'rows'>): Data
     const numbers = present.map((value) => numberValue(value)).filter((value): value is number => value !== null)
     const allNumbers = present.length > 0 && numbers.length === present.length
     const allBooleans = present.length > 0 && present.every((value) => typeof value === 'boolean' || value === 'true' || value === 'false')
-    const allDates = present.length > 0 && present.every((value) => value instanceof Date)
+    const allDates = present.length > 0 && present.every((value) => value instanceof Date || (typeof value === 'string' && isValidIsoDate(value)))
     const type: ColumnAnalysis['type'] = present.length === 0 ? 'empty' : allNumbers ? 'number' : allBooleans ? 'boolean' : allDates ? 'date' : numbers.length > 0 ? 'mixed' : 'text'
     const analysis: ColumnAnalysis = { name, type, missing: values.filter(isMissing).length, distinct: new Set(present.map((value) => value instanceof Date ? value.toISOString() : String(value))).size }
     if (type === 'number') {
@@ -211,6 +244,7 @@ export function createCleaningOptions(dataset: Pick<Dataset, 'columns' | 'rows'>
   const metrics = analyzeDataset(dataset)
   const columns: Record<string, ColumnCleaningConfig> = {}
   metrics.columnAnalysis.forEach((analysis) => {
+    const stringValues = dataset.rows.map((row) => row[analysis.name]).filter((value): value is string => typeof value === 'string')
     columns[analysis.name] = {
       enabled: true,
       missing: analysis.type === 'number' ? 'median' : 'mode',
@@ -220,9 +254,25 @@ export function createCleaningOptions(dataset: Pick<Dataset, 'columns' | 'rows'>
       iqrMultiplier: 1.5,
       zscoreThreshold: 3,
       outlierAction: 'cap',
+      text: { trim: stringValues.some((value) => value !== value.trim()), collapseSpaces: stringValues.some((value) => /\s{2,}/.test(value)), case: 'none', removeSpecialCharacters: false, findText: '', replaceText: '', removeEmptyStrings: false },
+      convertTo: analysis.type === 'date' && stringValues.length > 0 ? 'date' : 'keep',
+      renameTo: '',
+      remove: false,
+      splitDelimiter: '',
     }
   })
-  return { mode: modeName, columns, duplicates: { enabled: metrics.duplicates > 0, columns: [...dataset.columns], keep: 'first' } }
+  return {
+    mode: modeName,
+    columns,
+    duplicates: { enabled: metrics.duplicates > 0, columns: [...dataset.columns], keep: 'first' },
+    merge: { columns: [], delimiter: ' ', name: 'Merged column', removeSources: false },
+    removeEmptyRows: false,
+    removeEmptyColumns: false,
+    missingColumnThreshold: null,
+    filter: { enabled: false, column: dataset.columns[0] ?? null, operator: 'contains', value: '' },
+    sort: { column: null, direction: 'asc' },
+    columnOrder: [...dataset.columns],
+  }
 }
 
 export function cleanDataset(dataset: Pick<Dataset, 'columns' | 'rows'>, options: CleaningOptions): CleaningResult {
@@ -235,8 +285,12 @@ export function cleanDataset(dataset: Pick<Dataset, 'columns' | 'rows'>, options
     enabled: false, missing: 'leave' as MissingStrategy, customValue: '', outlierEnabled: false,
     outlierMethod: 'iqr' as OutlierMethod, iqrMultiplier: 1.5, zscoreThreshold: 3,
     outlierAction: 'leave' as OutlierAction,
+    text: { trim: false, collapseSpaces: false, case: 'none', removeSpecialCharacters: false, findText: '', replaceText: '', removeEmptyStrings: false },
+    convertTo: 'keep', renameTo: '', remove: false, splitDelimiter: '',
   }
   const toDrop = new Set<number>()
+  const affectedColumns = new Set<string>()
+  let rowsRemoved = 0
 
   dataset.columns.forEach((column) => {
     const config = activeConfig(column)
@@ -262,10 +316,15 @@ export function cleanDataset(dataset: Pick<Dataset, 'columns' | 'rows'>, options
       if (value === undefined || isMissing(value)) return row
       missingResolved += 1
       modifiedCells += 1
+      affectedColumns.add(column)
       return { ...row, [column]: value }
     })
   })
-  if (toDrop.size) rows = rows.filter((_, index) => !toDrop.has(index))
+  if (toDrop.size) {
+    rowsRemoved += toDrop.size
+    rows = rows.filter((_, index) => !toDrop.has(index))
+    dataset.columns.forEach((column) => { if (activeConfig(column).missing === 'drop-rows') affectedColumns.add(column) })
+  }
 
   const outlierRows = new Set<number>()
   dataset.columns.forEach((column) => {
@@ -282,17 +341,21 @@ export function cleanDataset(dataset: Pick<Dataset, 'columns' | 'rows'>, options
         rows[index] = { ...row, [column]: replacement }
         outliersTreated += 1
         modifiedCells += 1
+        affectedColumns.add(column)
       } else if (config.outlierAction === 'cap') {
         const capped = Math.min(bounds.upper, Math.max(bounds.lower, value))
         rows[index] = { ...row, [column]: capped }
         outliersTreated += 1
         modifiedCells += 1
+        affectedColumns.add(column)
       }
     })
   })
   if (outlierRows.size) {
     outliersTreated += outlierRows.size
+    rowsRemoved += outlierRows.size
     rows = rows.filter((_, index) => !outlierRows.has(index))
+    dataset.columns.forEach((column) => { if (activeConfig(column).outlierAction === 'remove') affectedColumns.add(column) })
   }
 
   const duplicateColumns = options.duplicates.columns.filter((column) => dataset.columns.includes(column))
@@ -315,7 +378,17 @@ export function cleanDataset(dataset: Pick<Dataset, 'columns' | 'rows'>, options
       }).reverse()
     }
   }
-  return { rows, missingResolved, duplicatesRemoved, outliersTreated, modifiedCells, rowsRemoved: toDrop.size + outlierRows.size }
+  const transformed = applyDataTransformations({ columns: dataset.columns, rows }, options)
+  if (duplicatesRemoved) options.duplicates.columns.forEach((column) => affectedColumns.add(column))
+  return {
+    ...transformed,
+    missingResolved,
+    duplicatesRemoved,
+    outliersTreated,
+    modifiedCells: modifiedCells + transformed.modifiedCells,
+    rowsRemoved: Math.max(rowsRemoved + transformed.rowsRemoved, dataset.rows.length - transformed.rows.length),
+    affectedColumns: [...new Set([...affectedColumns, ...transformed.affectedColumns])],
+  }
 }
 
 export function exportCsv(dataset: Pick<Dataset, 'columns' | 'rows'>) {
