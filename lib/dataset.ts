@@ -34,6 +34,9 @@ export type MissingStrategy = 'median' | 'mean' | 'mode' | 'custom' | 'forward' 
 export type OutlierMethod = 'iqr' | 'zscore'
 export type OutlierAction = 'cap' | 'remove' | 'median' | 'leave'
 export type TransformType = 'keep' | 'text' | 'number' | 'boolean' | 'date'
+export type NumericTransform = { enabled: boolean; method: 'min-max' | 'z-score' | 'round'; decimals: number }
+export type CalculatedColumn = { enabled: boolean; name: string; left: string | null; operator: '+' | '-' | '*' | '/'; right: string; rightIsColumn: boolean }
+export type ValidationConfig = { email: boolean; phone: boolean; date: boolean; nonNegative: boolean; minimum: string; maximum: string; consistentType: boolean; action: 'flag' | 'replace' | 'remove-row'; replacement: string }
 export type TextCase = 'none' | 'upper' | 'lower' | 'title'
 export type DataFilterOperator = 'contains' | 'equals' | 'not-equals' | 'greater-than' | 'less-than' | 'is-empty' | 'not-empty'
 export type ColumnCleaningConfig = {
@@ -47,6 +50,8 @@ export type ColumnCleaningConfig = {
   outlierAction: OutlierAction
   text: { trim: boolean; collapseSpaces: boolean; case: TextCase; removeSpecialCharacters: boolean; findText: string; replaceText: string; removeEmptyStrings: boolean }
   convertTo: TransformType
+  numericTransform: NumericTransform
+  validation: ValidationConfig
   renameTo: string
   remove: boolean
   splitDelimiter: string
@@ -59,9 +64,10 @@ export type CleaningOptions = {
   removeEmptyRows: boolean
   removeEmptyColumns: boolean
   missingColumnThreshold: number | null
-  filter: { enabled: boolean; column: string | null; operator: DataFilterOperator; value: string }
+  filter: { enabled: boolean; column: string | null; operator: DataFilterOperator; value: string; conditions: Array<{ column: string | null; operator: DataFilterOperator; value: string }>; combine: 'and' | 'or' }
   sort: { column: string | null; direction: 'asc' | 'desc' }
   columnOrder: string[]
+  calculatedColumn: CalculatedColumn
 }
 export type CleaningResult = {
   columns: string[]
@@ -256,6 +262,8 @@ export function createCleaningOptions(dataset: Pick<Dataset, 'columns' | 'rows'>
       outlierAction: 'cap',
       text: { trim: stringValues.some((value) => value !== value.trim()), collapseSpaces: stringValues.some((value) => /\s{2,}/.test(value)), case: 'none', removeSpecialCharacters: false, findText: '', replaceText: '', removeEmptyStrings: false },
       convertTo: analysis.type === 'date' && stringValues.length > 0 ? 'date' : 'keep',
+      numericTransform: { enabled: false, method: 'min-max', decimals: 2 },
+      validation: { email: false, phone: false, date: false, nonNegative: false, minimum: '', maximum: '', consistentType: false, action: 'flag', replacement: '' },
       renameTo: '',
       remove: false,
       splitDelimiter: '',
@@ -269,10 +277,39 @@ export function createCleaningOptions(dataset: Pick<Dataset, 'columns' | 'rows'>
     removeEmptyRows: false,
     removeEmptyColumns: false,
     missingColumnThreshold: null,
-    filter: { enabled: false, column: dataset.columns[0] ?? null, operator: 'contains', value: '' },
+    filter: { enabled: false, column: dataset.columns[0] ?? null, operator: 'contains', value: '', conditions: [], combine: 'and' },
     sort: { column: null, direction: 'asc' },
     columnOrder: [...dataset.columns],
+    calculatedColumn: { enabled: false, name: 'Calculated column', left: dataset.columns[0] ?? null, operator: '+', right: '', rightIsColumn: false },
   }
+}
+
+export type ValidationIssue = { rowIndex: number; column: string; rule: string; value: CellValue }
+
+export function validateDataset(dataset: Pick<Dataset, 'columns' | 'rows'>, options: CleaningOptions): ValidationIssue[] {
+  const issues: ValidationIssue[] = []
+  dataset.columns.forEach((column) => {
+    const config = options.columns[column]?.validation
+    if (!config) return
+    const presentValues = dataset.rows.map((row) => row[column]).filter((value) => !isMissing(value))
+    const numericCount = presentValues.filter((value) => numberValue(value) !== null).length
+    const expectsNumeric = presentValues.length > 0 && numericCount > presentValues.length / 2
+    dataset.rows.forEach((row, rowIndex) => {
+      const value = row[column]
+      if (isMissing(value)) return
+      const text = value instanceof Date ? value.toISOString() : String(value).trim()
+      const add = (rule: string) => issues.push({ rowIndex: rowIndex + 1, column, rule, value })
+      if (config.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(text)) add('Invalid email')
+      if (config.phone && !/^\+?[\d().\s-]{7,20}$/.test(text)) add('Invalid phone')
+      if (config.date && !(value instanceof Date && !Number.isNaN(value.getTime())) && !(/^\d{4}-\d{2}-\d{2}$/.test(text) && isValidIsoDate(text))) add('Invalid date')
+      const numeric = numberValue(value)
+      if (config.nonNegative && numeric !== null && numeric < 0) add('Negative number')
+      if (config.minimum !== '' && numeric !== null && numeric < Number(config.minimum)) add(`Below minimum ${config.minimum}`)
+      if (config.maximum !== '' && numeric !== null && numeric > Number(config.maximum)) add(`Above maximum ${config.maximum}`)
+      if (config.consistentType && expectsNumeric && numeric === null) add('Inconsistent numeric type')
+    })
+  })
+  return issues
 }
 
 export function cleanDataset(dataset: Pick<Dataset, 'columns' | 'rows'>, options: CleaningOptions): CleaningResult {
@@ -286,7 +323,9 @@ export function cleanDataset(dataset: Pick<Dataset, 'columns' | 'rows'>, options
     outlierMethod: 'iqr' as OutlierMethod, iqrMultiplier: 1.5, zscoreThreshold: 3,
     outlierAction: 'leave' as OutlierAction,
     text: { trim: false, collapseSpaces: false, case: 'none', removeSpecialCharacters: false, findText: '', replaceText: '', removeEmptyStrings: false },
-    convertTo: 'keep', renameTo: '', remove: false, splitDelimiter: '',
+    convertTo: 'keep', numericTransform: { enabled: false, method: 'min-max', decimals: 2 },
+    validation: { email: false, phone: false, date: false, nonNegative: false, minimum: '', maximum: '', consistentType: false, action: 'flag', replacement: '' },
+    renameTo: '', remove: false, splitDelimiter: '',
   }
   const toDrop = new Set<number>()
   const affectedColumns = new Set<string>()
@@ -378,6 +417,30 @@ export function cleanDataset(dataset: Pick<Dataset, 'columns' | 'rows'>, options
       }).reverse()
     }
   }
+  const validationIssues = validateDataset({ columns: dataset.columns, rows }, options)
+  const invalidRowIndexes = new Set<number>()
+  const replacedCells = new Set<string>()
+  validationIssues.forEach((issue) => {
+    const config = activeConfig(issue.column).validation
+    if (config.action === 'remove-row') invalidRowIndexes.add(issue.rowIndex - 1)
+    const cellKey = `${issue.rowIndex - 1}:${issue.column}`
+    if (config.action === 'replace' && config.replacement !== '' && !replacedCells.has(cellKey)) {
+      replacedCells.add(cellKey)
+      const rowIndex = issue.rowIndex - 1
+      const currentValue = rows[rowIndex]?.[issue.column]
+      if (currentValue !== undefined) {
+        const replacement: CellValue = typeof currentValue === 'number' && Number.isFinite(Number(config.replacement)) ? Number(config.replacement) : config.replacement
+        rows[rowIndex] = { ...rows[rowIndex], [issue.column]: replacement }
+        modifiedCells += 1
+        affectedColumns.add(issue.column)
+      }
+    }
+  })
+  if (invalidRowIndexes.size) {
+    rowsRemoved += invalidRowIndexes.size
+    rows = rows.filter((_row, index) => !invalidRowIndexes.has(index))
+    validationIssues.forEach((issue) => { if (activeConfig(issue.column).validation.action === 'remove-row') affectedColumns.add(issue.column) })
+  }
   const transformed = applyDataTransformations({ columns: dataset.columns, rows }, options)
   if (duplicatesRemoved) options.duplicates.columns.forEach((column) => affectedColumns.add(column))
   return {
@@ -386,6 +449,7 @@ export function cleanDataset(dataset: Pick<Dataset, 'columns' | 'rows'>, options
     duplicatesRemoved,
     outliersTreated,
     modifiedCells: modifiedCells + transformed.modifiedCells,
+    invalidValues: transformed.invalidValues + validationIssues.length,
     rowsRemoved: Math.max(rowsRemoved + transformed.rowsRemoved, dataset.rows.length - transformed.rows.length),
     affectedColumns: [...new Set([...affectedColumns, ...transformed.affectedColumns])],
   }

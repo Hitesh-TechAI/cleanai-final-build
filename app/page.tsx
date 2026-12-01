@@ -107,8 +107,8 @@ export default function Page() {
     if (!dataset) return
     const selected = Object.values(options.columns).some((column) => {
       const text = column.text
-      return column.enabled && (column.missing !== 'leave' || column.outlierEnabled || column.convertTo !== 'keep' || Boolean(column.renameTo.trim()) || column.remove || Boolean(column.splitDelimiter) || text.trim || text.collapseSpaces || text.case !== 'none' || text.removeSpecialCharacters || Boolean(text.findText) || text.removeEmptyStrings)
-    }) || options.duplicates.enabled || options.merge.columns.length > 1 || options.removeEmptyRows || options.removeEmptyColumns || options.missingColumnThreshold !== null || options.filter.enabled || Boolean(options.sort.column) || options.columnOrder.some((column, index) => column !== currentColumns[index])
+      return column.enabled && (column.missing !== 'leave' || column.outlierEnabled || column.convertTo !== 'keep' || column.numericTransform.enabled || Boolean(column.renameTo.trim()) || column.remove || Boolean(column.splitDelimiter) || text.trim || text.collapseSpaces || text.case !== 'none' || text.removeSpecialCharacters || Boolean(text.findText) || text.removeEmptyStrings)
+    }) || options.duplicates.enabled || options.merge.columns.length > 1 || options.removeEmptyRows || options.removeEmptyColumns || options.missingColumnThreshold !== null || options.filter.enabled || Boolean(options.sort.column) || options.calculatedColumn.enabled || options.filter.conditions.length > 0 || Object.values(options.columns).some((column) => column.enabled && column.validation.action !== 'flag' && (column.validation.email || column.validation.phone || column.validation.date || column.validation.nonNegative || column.validation.consistentType || column.validation.minimum !== '' || column.validation.maximum !== '')) || options.columnOrder.some((column, index) => column !== currentColumns[index])
     if (!selected) {
       notify('Select at least one operation to preview')
       return

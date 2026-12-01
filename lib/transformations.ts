@@ -127,6 +127,27 @@ export function applyDataTransformations(dataset: { columns: string[]; rows: Dat
       })
     }
 
+    if (config.numericTransform.enabled) {
+      const numeric = rows.map((row) => asNumber(row[column]))
+      const values = numeric.filter((value): value is number => value !== null)
+      if (values.length) {
+        const mean = values.reduce((sum, value) => sum + value, 0) / values.length
+        const deviation = Math.sqrt(values.reduce((sum, value) => sum + (value - mean) ** 2, 0) / values.length)
+        const min = Math.min(...values)
+        const max = Math.max(...values)
+        rows = rows.map((row, index) => {
+          const value = numeric[index]
+          if (value === null) return row
+          let next: number
+          if (config.numericTransform.method === 'min-max') next = max === min ? 0 : (value - min) / (max - min)
+          else if (config.numericTransform.method === 'z-score') next = deviation === 0 ? 0 : (value - mean) / deviation
+          else next = Number(value.toFixed(Math.min(12, Math.max(0, config.numericTransform.decimals))))
+          if (next !== value) { modifiedCells += 1; affectedColumns.add(column) }
+          return { ...row, [column]: next }
+        })
+      }
+    }
+
     if (config.splitDelimiter) {
       const splitSource = rows.map((row) => row[column])
       const parts = splitSource.map((value) => typeof value === 'string' ? value.split(config.splitDelimiter) : [])
@@ -143,6 +164,28 @@ export function applyDataTransformations(dataset: { columns: string[]; rows: Dat
         affectedColumns.add(column)
         newColumns.forEach((name) => affectedColumns.add(name))
       }
+    }
+  }
+
+  if (options.calculatedColumn.enabled && options.calculatedColumn.left && options.calculatedColumn.name.trim()) {
+    const { left, operator, right, rightIsColumn } = options.calculatedColumn
+    const name = uniqueName(options.calculatedColumn.name, columns)
+    const constant = Number(right)
+    if (columns.includes(left) && (rightIsColumn ? columns.includes(right) : Number.isFinite(constant) && right.trim() !== '')) {
+      rows = rows.map((row) => {
+        const a = asNumber(row[left])
+        const b = rightIsColumn ? asNumber(row[right]) : constant
+        if (a === null || b === null || (operator === '/' && b === 0)) return { ...row, [name]: null }
+        const value = operator === '+' ? a + b : operator === '-' ? a - b : operator === '*' ? a * b : a / b
+        const result = Number.isFinite(value) ? value : null
+        if (result !== null) modifiedCells += 1
+        return { ...row, [name]: result }
+      })
+      columns.push(name)
+      columnsAdded += 1
+      affectedColumns.add(left)
+      if (rightIsColumn) affectedColumns.add(right)
+      affectedColumns.add(name)
     }
   }
 
@@ -227,12 +270,20 @@ export function applyDataTransformations(dataset: { columns: string[]; rows: Dat
   }
 
   const filterColumn = options.filter.column ? (renameMap.get(options.filter.column) ?? options.filter.column) : null
-  if (options.filter.enabled && filterColumn && columns.includes(filterColumn)) {
-    const before = rows.length
-    rows = rows.filter((row) => matchesFilter(row[filterColumn], options.filter.operator, options.filter.value))
-    rowsFiltered = before - rows.length
-    rowsRemoved += rowsFiltered
-    affectedColumns.add(filterColumn)
+  if (options.filter.enabled) {
+    const conditions = [
+      ...(filterColumn ? [{ column: filterColumn, operator: options.filter.operator, value: options.filter.value }] : []),
+      ...options.filter.conditions.map((condition) => ({ ...condition, column: condition.column ? renameMap.get(condition.column) ?? condition.column : null })),
+    ].filter((condition) => condition.column && columns.includes(condition.column))
+    if (conditions.length) {
+      const before = rows.length
+      rows = rows.filter((row) => options.filter.combine === 'and'
+        ? conditions.every((condition) => matchesFilter(row[condition.column!], condition.operator, condition.value))
+        : conditions.some((condition) => matchesFilter(row[condition.column!], condition.operator, condition.value)))
+      rowsFiltered = before - rows.length
+      rowsRemoved += rowsFiltered
+      conditions.forEach((condition) => affectedColumns.add(condition.column!))
+    }
   }
 
   if (options.sort.column) {
