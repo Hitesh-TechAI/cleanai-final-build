@@ -7,9 +7,10 @@ import {
   RefreshCw, Search, ShieldCheck, Sparkles, Table2, Upload, UserRound, WandSparkles, X, Zap,
 } from 'lucide-react'
 import {
-  analyzeDataset, cleanDataset, exportCsv, exportExcel, parseDataset,
-  type Dataset, type DatasetMetrics, type CleaningOptions,
+  analyzeDataset, cleanDataset, createCleaningOptions, exportCsv, exportExcel, parseDataset,
+  type Dataset, type DatasetMetrics, type CleaningOptions, type CleaningResult,
 } from '@/lib/dataset'
+import { CleaningControls } from '@/components/cleaning-controls'
 
 const navItems = [
   { label: 'Overview', icon: LayoutDashboard }, { label: 'Datasets', icon: Database },
@@ -17,7 +18,6 @@ const navItems = [
   { label: 'Cleaning plans', icon: WandSparkles }, { label: 'Versions', icon: GitBranch },
   { label: 'Reports', icon: FileCheck2 }, { label: 'Activity log', icon: History },
 ]
-const defaultOptions: CleaningOptions = { fillMissing: true, removeDuplicates: true, outlierMode: 'cap' }
 const formatNumber = (value: number) => new Intl.NumberFormat().format(value)
 const formatBytes = (bytes: number) => bytes < 1024 * 1024 ? `${Math.max(1, Math.round(bytes / 1024))} KB` : `${(bytes / (1024 * 1024)).toFixed(1)} MB`
 const downloadFile = (blob: Blob, name: string) => {
@@ -36,8 +36,11 @@ export default function Page() {
   const [dataset, setDataset] = useState<Dataset | null>(null)
   const [originalMetrics, setOriginalMetrics] = useState<DatasetMetrics | null>(null)
   const [cleanedRows, setCleanedRows] = useState<Dataset['rows'] | null>(null)
-  const [cleaningStats, setCleaningStats] = useState<{ missingResolved: number; duplicatesRemoved: number; outliersTreated: number } | null>(null)
-  const [options, setOptions] = useState<CleaningOptions>(defaultOptions)
+  const [cleaningStats, setCleaningStats] = useState<CleaningResult | null>(null)
+  const [options, setOptions] = useState<CleaningOptions>(() => createCleaningOptions({ columns: [], rows: [] }))
+  const [cleaningPreview, setCleaningPreview] = useState<CleaningResult | null>(null)
+  const [versions, setVersions] = useState<Array<{ label: string; rows: Dataset['rows']; source: boolean; result: CleaningResult | null; options: CleaningOptions; summary: string }>>([])
+  const [activityLog, setActivityLog] = useState<string[]>([])
   const [uploadOpen, setUploadOpen] = useState(false)
   const [dragActive, setDragActive] = useState(false)
   const [loading, setLoading] = useState(false)
@@ -70,7 +73,11 @@ export default function Page() {
       setOriginalMetrics(metrics)
       setCleanedRows(null)
       setCleaningStats(null)
-      setOptions(defaultOptions)
+      setCleaningPreview(null)
+      const recommendedOptions = createCleaningOptions(parsed, 'hybrid')
+      setOptions(recommendedOptions)
+      setVersions([{ label: 'v1 · Original', rows: parsed.rows.map((row) => ({ ...row })), source: true, result: null, options: recommendedOptions, summary: 'Immutable uploaded source' }])
+      setActivityLog([`Loaded ${file.name} · ${formatNumber(metrics.rows)} rows profiled`])
       setUploadOpen(false)
       setActiveNav('Overview')
       setFilter('')
@@ -92,23 +99,49 @@ export default function Page() {
     void loadFile(event.dataTransfer.files?.[0])
   }
 
-  const runCleaning = () => {
+  const previewCleaning = () => {
     if (!dataset) return
-    if (!options.fillMissing && !options.removeDuplicates && options.outlierMode === 'none') {
-      notify('Choose at least one cleaning operation first')
+    const selected = Object.values(options.columns).some((column) => column.enabled && (column.missing !== 'leave' || column.outlierEnabled)) || options.duplicates.enabled
+    if (!selected) {
+      notify('Select at least one operation to preview')
       return
     }
-    const result = cleanDataset(dataset, options)
-    setCleanedRows(result.rows)
-    setCleaningStats({ missingResolved: result.missingResolved, duplicatesRemoved: result.duplicatesRemoved, outliersTreated: result.outliersTreated })
+    setCleaningPreview(cleanDataset(dataset, options))
     setActiveNav('Cleaning plans')
-    notify(`Cleaning complete — ${formatNumber(result.rows.length)} rows remain`)
+    setActivityLog((current) => [`Prepared a ${options.mode} cleaning preview`, ...current].slice(0, 20))
+  }
+  const applyCleaning = () => {
+    if (!dataset || !cleaningPreview) return
+    const result = cleaningPreview
+    const nextRows = result.rows.map((row) => ({ ...row }))
+    setCleanedRows(nextRows)
+    setCleaningStats(result)
+    setVersions((current) => [...current, { label: `v${current.length + 1} · Cleaned`, rows: nextRows, source: false, result, options, summary: `${result.modifiedCells} cells changed · ${result.rowsRemoved} rows removed` }])
+    setActivityLog((current) => [`Applied ${options.mode} cleaning · ${result.modifiedCells} cells changed · ${result.rowsRemoved} rows removed`, ...current].slice(0, 20))
+    setCleaningPreview(null)
+    setActiveNav('Cleaning plans')
+    notify(`Cleaning applied — ${formatNumber(result.rows.length)} rows remain`)
+  }
+  const updateCleaningOptions = (next: CleaningOptions) => {
+    setOptions(next)
+    setCleaningPreview(null)
+  }
+  const restoreVersion = (version: (typeof versions)[number]) => {
+    setCleanedRows(version.source ? null : version.rows.map((row) => ({ ...row })))
+    setCleaningStats(version.result)
+    setOptions(version.options)
+    setCleaningPreview(null)
+    setActivityLog((current) => [`Restored ${version.label}`, ...current].slice(0, 20))
+    notify(`Restored ${version.label}`)
   }
   const resetDataset = () => {
     setDataset(null)
     setOriginalMetrics(null)
     setCleanedRows(null)
     setCleaningStats(null)
+    setCleaningPreview(null)
+    setVersions([])
+    setActivityLog([])
     setError('')
     setFilter('')
     setUploadOpen(true)
@@ -124,8 +157,13 @@ export default function Page() {
     if (!dataset || !originalMetrics || !currentMetrics) return
     const report = {
       report: 'CleanAI dataset cleaning report', generatedAt: new Date().toISOString(), fileName: dataset.fileName,
-      originalMetrics, cleaningOperations: cleanedRows ? options : null,
-      results: cleaningStats, finalMetrics: currentMetrics,
+      originalMetrics,
+      selectedCleaningMode: options.mode,
+      cleaningOperations: cleanedRows ? options : null,
+      results: cleaningStats,
+      finalMetrics: currentMetrics,
+      versions: versions.map(({ label, summary }) => ({ label, summary })),
+      activityLog,
     }
     downloadFile(new Blob([JSON.stringify(report, null, 2)], { type: 'application/json' }), `${dataset.fileName.replace(/\.[^.]+$/, '')}_cleaning_report.json`)
     notify('Cleaning report downloaded')
@@ -159,7 +197,7 @@ export default function Page() {
           <header className="flex h-16 items-center justify-between border-b border-border bg-background/80 px-5 backdrop-blur-xl lg:px-8"><div className="flex items-center gap-3"><div className="brand-mark lg:hidden"><Sparkles className="size-4" /></div><span className="font-mono text-xs text-muted-foreground">Workspace /</span><span className="text-xs font-medium">{activeNav}</span></div><div className="flex items-center gap-2"><button className="icon-button hidden sm:inline-flex" onClick={() => { setActiveNav('Explorer'); document.getElementById('dataset-table')?.scrollIntoView({ behavior: 'smooth' }) }} aria-label="Search dataset"><Search className="size-4" /></button><button className="icon-button" onClick={() => notify(dataset ? 'This session has no pending notifications' : 'Upload a file to get started')} aria-label="Notifications"><Bell className="size-4" /></button><button className="button-primary" onClick={() => { setError(''); setUploadOpen(true) }}><Plus className="size-4" /> <span className="hidden sm:inline">New dataset</span></button></div></header>
 
           <div className="mx-auto max-w-[1440px] px-5 py-7 lg:px-8 lg:py-9">
-            <div className="mb-8 flex flex-col justify-between gap-5 md:flex-row md:items-end"><div><div className="mb-3 flex items-center gap-2"><span className="eyebrow">{activeNav}</span><span className="status-pill"><span className={`size-1.5 rounded-full ${dataset ? 'bg-lime' : 'bg-muted-foreground'}`} />{dataset ? 'Dataset loaded locally' : 'Awaiting dataset'}</span></div><h1 className="text-balance text-3xl font-semibold tracking-[-0.04em] sm:text-4xl">{dataset ? dataset.fileName : 'Make your data trustworthy'}<span className="text-cyan">.</span></h1><p className="mt-2 max-w-2xl text-sm leading-6 text-muted-foreground">{sectionDescription[activeNav]}</p></div><div className="flex flex-wrap items-center gap-2">{dataset && <><button className="button-secondary" onClick={resetDataset}><RefreshCw className="size-4" />Reset</button><button className="button-secondary" onClick={exportReport} disabled={!cleanedRows}><ArrowDownToLine className="size-4" />Export report</button></>}<button className="button-primary" onClick={() => dataset ? runCleaning() : setUploadOpen(true)} disabled={dataset ? !cleanable : false}>{dataset ? <Play className="size-4" /> : <Upload className="size-4" />}{dataset ? 'Run cleaning' : 'Upload dataset'}</button></div></div>
+            <div className="mb-8 flex flex-col justify-between gap-5 md:flex-row md:items-end"><div><div className="mb-3 flex items-center gap-2"><span className="eyebrow">{activeNav}</span><span className="status-pill"><span className={`size-1.5 rounded-full ${dataset ? 'bg-lime' : 'bg-muted-foreground'}`} />{dataset ? 'Dataset loaded locally' : 'Awaiting dataset'}</span></div><h1 className="text-balance text-3xl font-semibold tracking-[-0.04em] sm:text-4xl">{dataset ? dataset.fileName : 'Make your data trustworthy'}<span className="text-cyan">.</span></h1><p className="mt-2 max-w-2xl text-sm leading-6 text-muted-foreground">{sectionDescription[activeNav]}</p></div><div className="flex flex-wrap items-center gap-2">{dataset && <><button className="button-secondary" onClick={resetDataset}><RefreshCw className="size-4" />Reset</button><button className="button-secondary" onClick={exportReport} disabled={!cleanedRows}><ArrowDownToLine className="size-4" />Export report</button></>}<button className="button-primary" onClick={() => dataset ? previewCleaning() : setUploadOpen(true)} disabled={dataset ? !cleanable : false}>{dataset ? <Play className="size-4" /> : <Upload className="size-4" />}{dataset ? 'Preview plan' : 'Upload dataset'}</button></div></div>
 
             {isEmpty ? <div className="panel mb-5 flex flex-col items-center px-6 py-12 text-center"><div className="brand-mark size-12"><CloudUpload className="size-5" /></div><h2 className="mt-5 text-xl font-semibold tracking-tight">Start with a real dataset</h2><p className="mt-2 max-w-lg text-sm leading-6 text-muted-foreground">Upload CSV, XLSX or XLS. CleanAI profiles the file in your browser, identifies quality issues and lets you export the cleaned result.</p><button className="button-primary mt-5" onClick={() => setUploadOpen(true)}><Plus className="size-4" />Choose a file</button><p className="mt-3 font-mono text-[10px] text-muted-foreground">CSV · XLSX · XLS · processed in memory only</p></div> : <>
               <div className="hero-grid mb-5">
@@ -168,20 +206,21 @@ export default function Page() {
               </div>
 
               <div className="grid gap-5 xl:grid-cols-[1.35fr_0.65fr]">
-                <div className="panel overflow-hidden"><div className="panel-header"><div><p className="eyebrow">Quality signals</p><h3 className="mt-1 text-base font-semibold tracking-tight">Issues detected</h3></div><span className="font-mono text-xs text-muted-foreground">{formatNumber((activeMetrics?.missing ?? 0) + (activeMetrics?.duplicates ?? 0) + (activeMetrics?.outliers ?? 0))} findings</span></div><div className="p-5"><div className="mb-7 flex items-center gap-6"><div className="issue-donut" style={{ background: issueGradient(activeMetrics) }}><div className="issue-donut-inner"><span className="text-2xl font-semibold">{formatNumber((activeMetrics?.missing ?? 0) + (activeMetrics?.duplicates ?? 0) + (activeMetrics?.outliers ?? 0))}</span><span className="font-mono text-[10px] text-muted-foreground">FINDINGS</span></div></div><div className="flex flex-1 flex-col gap-3"><Issue label="Missing cells" count={activeMetrics?.missing ?? 0} color="bg-[#67e8f9]" total={(activeMetrics?.missing ?? 0) + (activeMetrics?.duplicates ?? 0) + (activeMetrics?.outliers ?? 0)} /><Issue label="Duplicate rows" count={activeMetrics?.duplicates ?? 0} color="bg-[#bef264]" total={(activeMetrics?.missing ?? 0) + (activeMetrics?.duplicates ?? 0) + (activeMetrics?.outliers ?? 0)} /><Issue label="Outlier values" count={activeMetrics?.outliers ?? 0} color="bg-[#fb7185]" total={(activeMetrics?.missing ?? 0) + (activeMetrics?.duplicates ?? 0) + (activeMetrics?.outliers ?? 0)} /></div></div><div className="rounded-lg border border-border bg-muted/30 p-3"><div className="flex items-start gap-3"><Sparkles className="mt-0.5 size-4 shrink-0 text-lime" /><div><p className="text-xs font-medium">Cleaning plan</p><p className="mt-1 text-xs leading-5 text-muted-foreground">Select missing-value imputation, exact duplicate removal, and an IQR outlier strategy. Operations apply to a copy; your uploaded source stays unchanged.</p></div><button onClick={() => setActiveNav('Cleaning plans')} className="ml-auto shrink-0 rounded-md bg-lime px-2.5 py-1.5 text-[11px] font-semibold text-lime-foreground hover:opacity-90">Configure</button></div></div></div></div>
+                <div className="panel overflow-hidden"><div className="panel-header"><div><p className="eyebrow">Quality signals</p><h3 className="mt-1 text-base font-semibold tracking-tight">Issues detected</h3></div><span className="font-mono text-xs text-muted-foreground">{formatNumber((activeMetrics?.missing ?? 0) + (activeMetrics?.duplicates ?? 0) + (activeMetrics?.outliers ?? 0))} findings</span></div><div className="p-5"><div className="mb-7 flex items-center gap-6"><div className="issue-donut" style={{ background: issueGradient(activeMetrics) }}><div className="issue-donut-inner"><span className="text-2xl font-semibold">{formatNumber((activeMetrics?.missing ?? 0) + (activeMetrics?.duplicates ?? 0) + (activeMetrics?.outliers ?? 0))}</span><span className="font-mono text-[10px] text-muted-foreground">FINDINGS</span></div></div><div className="flex flex-1 flex-col gap-3"><Issue label="Missing cells" count={activeMetrics?.missing ?? 0} color="bg-[#67e8f9]" total={(activeMetrics?.missing ?? 0) + (activeMetrics?.duplicates ?? 0) + (activeMetrics?.outliers ?? 0)} /><Issue label="Duplicate rows" count={activeMetrics?.duplicates ?? 0} color="bg-[#bef264]" total={(activeMetrics?.missing ?? 0) + (activeMetrics?.duplicates ?? 0) + (activeMetrics?.outliers ?? 0)} /><Issue label="Outlier values" count={activeMetrics?.outliers ?? 0} color="bg-[#fb7185]" total={(activeMetrics?.missing ?? 0) + (activeMetrics?.duplicates ?? 0) + (activeMetrics?.outliers ?? 0)} /></div></div><div className="rounded-lg border border-border bg-muted/30 p-3"><div className="flex items-start gap-3"><Sparkles className="mt-0.5 size-4 shrink-0 text-lime" /><div><p className="text-xs font-medium">Cleaning plan</p><p className="mt-1 text-xs leading-5 text-muted-foreground">Review per-column recommendations for missing values, duplicates and outliers. Preview every change before applying it to a separate working copy.</p></div><button onClick={() => setActiveNav('Cleaning plans')} className="ml-auto shrink-0 rounded-md bg-lime px-2.5 py-1.5 text-[11px] font-semibold text-lime-foreground hover:opacity-90">Configure</button></div></div></div></div>
                 <div className="panel"><div className="panel-header"><div><p className="eyebrow">Analysis</p><h3 className="mt-1 text-base font-semibold tracking-tight">Column profiles</h3></div><button className="button-ghost" onClick={() => setActiveNav('AI Analysis')}>Details <ArrowUpRight className="size-3.5" /></button></div><div className="p-5">{activeMetrics?.columnAnalysis.slice(0, 5).map((column) => <div key={column.name} className="timeline-item"><div className="timeline-dot text-cyan"><Database className="size-3" /></div><div className="min-w-0 flex-1"><p className="truncate text-xs font-medium">{column.name}</p><p className="mt-1 text-[10px] text-muted-foreground">{column.type} · {formatNumber(column.distinct)} unique · {column.missing} missing</p></div><span className="font-mono text-[10px] text-muted-foreground">{column.type === 'number' ? `${column.outliers} outliers` : `${column.missing} null`}</span></div>)}</div></div>
               </div>
 
               <section className="panel mt-5 overflow-hidden" id="dataset-table"><div className="panel-header"><div><p className="eyebrow">Dataset preview · first 10 matches</p><h3 className="mt-1 text-base font-semibold tracking-tight">{cleanedRows ? 'Cleaned data' : 'Source data'} <span className="ml-2 rounded-md bg-accent px-1.5 py-1 font-mono text-[10px] font-normal text-muted-foreground">{cleanedRows ? 'WORKING COPY' : 'ORIGINAL'}</span></h3></div><div className="flex items-center gap-2"><input className="dataset-search" aria-label="Filter rows" placeholder="Search rows" value={filter} onChange={(event) => setFilter(event.target.value)} /><button className="button-secondary" onClick={() => exportDataset('csv')} disabled={!cleanable}><ArrowDownToLine className="size-3.5" /><span className="hidden sm:inline">CSV</span></button><button className="button-secondary" onClick={() => exportDataset('xlsx')} disabled={!cleanable}><ArrowDownToLine className="size-3.5" /><span className="hidden sm:inline">Excel</span></button></div></div><div className="overflow-x-auto"><table className="w-full min-w-[720px] text-left"><thead><tr>{dataset?.columns.map((column) => <th key={column} className="table-head">{column}</th>)}</tr></thead><tbody>{shownRows.map((row, rowIndex) => <tr key={rowIndex} className="table-row">{dataset?.columns.map((column) => <td key={`${rowIndex}-${column}`} className="table-cell">{formatCell(row[column])}</td>)}</tr>)}</tbody></table>{shownRows.length === 0 && <p className="p-6 text-center text-xs text-muted-foreground">No matching rows.</p>}</div><div className="flex items-center justify-between border-t border-border px-5 py-3"><span className="font-mono text-[10px] text-muted-foreground">Showing {shownRows.length} of {formatNumber(currentRows.length)} rows</span><span className="font-mono text-[10px] text-muted-foreground">{formatNumber(dataset?.columns.length ?? 0)} columns</span></div></section>
 
-              <section className="panel mt-5"><div className="panel-header"><div><p className="eyebrow">Cleaning controls</p><h3 className="mt-1 text-base font-semibold tracking-tight">Choose operations</h3></div><span className="font-mono text-[10px] text-muted-foreground">Browser memory only</span></div><div className="grid gap-3 p-5 md:grid-cols-3"><label className="operation-card"><input type="checkbox" checked={options.fillMissing} onChange={(event) => setOptions((current) => ({ ...current, fillMissing: event.target.checked }))} /><span><strong>Impute missing values</strong><small>Numerical columns: median. Categorical columns: most frequent value.</small></span></label><label className="operation-card"><input type="checkbox" checked={options.removeDuplicates} onChange={(event) => setOptions((current) => ({ ...current, removeDuplicates: event.target.checked }))} /><span><strong>Remove exact duplicates</strong><small>Keep the first occurrence of each identical row.</small></span></label><label className="operation-card"><span className="sr-only">Outlier treatment</span><span><strong>Outlier treatment</strong><small>IQR fences, calculated per numeric column.</small><select aria-label="Outlier treatment" value={options.outlierMode} onChange={(event) => setOptions((current) => ({ ...current, outlierMode: event.target.value as CleaningOptions['outlierMode'] }))}><option value="none">Leave unchanged</option><option value="cap">Cap at IQR bounds</option><option value="remove">Remove rows with outliers</option></select></span></label></div><div className="flex flex-col gap-3 border-t border-border px-5 py-4 sm:flex-row sm:items-center sm:justify-between"><p className="text-xs text-muted-foreground">Original uploaded rows are retained until reset; cleaning creates a separate result.</p><button className="button-primary" onClick={runCleaning} disabled={!cleanable}><Play className="size-4" />Apply selected operations</button></div></section>
+              <CleaningControls dataset={dataset} options={options} onChange={updateCleaningOptions} onPreview={previewCleaning} />
+              {cleaningPreview && <section className="panel mt-5 overflow-hidden" aria-labelledby="cleaning-preview-title"><div className="panel-header"><div><p className="eyebrow">Approval required · no changes applied yet</p><h3 id="cleaning-preview-title" className="mt-1 text-base font-semibold tracking-tight">Proposed cleaning plan</h3></div><button className="button-ghost" onClick={() => setCleaningPreview(null)}><X className="size-3.5" />Discard preview</button></div><div className="grid gap-4 p-5 sm:grid-cols-2 lg:grid-cols-4"><Metric label="Cells to modify" value={formatNumber(cleaningPreview.modifiedCells)} /><Metric label="Missing values resolved" value={formatNumber(cleaningPreview.missingResolved)} /><Metric label="Duplicates removed" value={formatNumber(cleaningPreview.duplicatesRemoved)} /><Metric label="Outliers treated" value={formatNumber(cleaningPreview.outliersTreated)} /><Metric label="Rows removed" value={formatNumber(cleaningPreview.rowsRemoved)} /><Metric label="Expected final rows" value={formatNumber(cleaningPreview.rows.length)} /><Metric label="Cleaning mode" value={options.mode} /></div><div className="grid gap-4 border-t border-border p-5 md:grid-cols-2"><div className="rounded-lg border border-border p-4"><p className="eyebrow">Before · source sample</p><pre className="mt-3 overflow-auto text-[10px] leading-5 text-muted-foreground">{JSON.stringify({ columns: dataset.columns, rows: dataset.rows.slice(0, 3) }, null, 2)}</pre></div><div className="rounded-lg border border-border p-4"><p className="eyebrow">After · proposed sample</p><pre className="mt-3 overflow-auto text-[10px] leading-5 text-muted-foreground">{JSON.stringify({ columns: dataset.columns, rows: cleaningPreview.rows.slice(0, 3) }, null, 2)}</pre></div></div><div className="flex flex-col gap-3 border-t border-border px-5 py-4 sm:flex-row sm:items-center sm:justify-between"><p className="text-xs text-muted-foreground">The immutable source stays intact. Applying creates a new in-memory dataset version.</p><button className="button-primary" onClick={applyCleaning}><Check className="size-4" />Apply cleaning</button></div></section>}
 
-              {cleanedRows && <section className="panel mt-5"><div className="panel-header"><div><p className="eyebrow">Before & after</p><h3 className="mt-1 text-base font-semibold tracking-tight">Cleaning results</h3></div><button className="button-secondary" onClick={exportReport}><ArrowDownToLine className="size-3.5" />Cleaning report</button></div><div className="grid gap-4 p-5 sm:grid-cols-2 lg:grid-cols-4"><Metric label="Rows before → after" value={`${formatNumber(originalMetrics?.rows ?? 0)} → ${formatNumber(currentMetrics?.rows ?? 0)}`} /><Metric label="Missing values resolved" value={formatNumber(cleaningStats?.missingResolved ?? 0)} /><Metric label="Duplicates removed" value={formatNumber(cleaningStats?.duplicatesRemoved ?? 0)} /><Metric label="Outliers treated" value={formatNumber(cleaningStats?.outliersTreated ?? 0)} /></div><div className="border-t border-border px-5 py-4"><p className="text-xs text-muted-foreground">Final quality score: <strong className="text-foreground">{currentMetrics?.score ?? 0}/100</strong> · {formatNumber(currentMetrics?.rows ?? 0)} rows · {formatNumber(currentMetrics?.missing ?? 0)} missing cells remaining.</p><div className="mt-3 flex flex-wrap gap-2"><button className="button-secondary" onClick={() => exportDataset('csv')}><ArrowDownToLine className="size-3.5" />Download CSV</button><button className="button-secondary" onClick={() => exportDataset('xlsx')}><ArrowDownToLine className="size-3.5" />Download Excel</button></div></div></section>}
+              {cleanedRows && <section className="panel mt-5"><div className="panel-header"><div><p className="eyebrow">Before & after</p><h3 className="mt-1 text-base font-semibold tracking-tight">Cleaning results</h3></div><button className="button-secondary" onClick={exportReport}><ArrowDownToLine className="size-3.5" />Cleaning report</button></div><div className="grid gap-4 p-5 sm:grid-cols-2 lg:grid-cols-4"><Metric label="Rows before → after" value={`${formatNumber(originalMetrics?.rows ?? 0)} → ${formatNumber(currentMetrics?.rows ?? 0)}`} /><Metric label="Missing values resolved" value={formatNumber(cleaningStats?.missingResolved ?? 0)} /><Metric label="Duplicates removed" value={formatNumber(cleaningStats?.duplicatesRemoved ?? 0)} /><Metric label="Outliers treated" value={formatNumber(cleaningStats?.outliersTreated ?? 0)} /><Metric label="Modified cells" value={formatNumber(cleaningStats?.modifiedCells ?? 0)} /><Metric label="Rows removed" value={formatNumber(cleaningStats?.rowsRemoved ?? 0)} /></div><div className="border-t border-border px-5 py-4"><p className="text-xs text-muted-foreground">Final quality score: <strong className="text-foreground">{currentMetrics?.score ?? 0}/100</strong> · {formatNumber(currentMetrics?.rows ?? 0)} rows · {formatNumber(currentMetrics?.missing ?? 0)} missing cells remaining.</p><div className="mt-3 flex flex-wrap gap-2"><button className="button-secondary" onClick={() => exportDataset('csv')}><ArrowDownToLine className="size-3.5" />Download CSV</button><button className="button-secondary" onClick={() => exportDataset('xlsx')}><ArrowDownToLine className="size-3.5" />Download Excel</button></div></div></section>}
 
               {activeNav === 'AI Analysis' && <section className="panel mt-5"><div className="panel-header"><div><p className="eyebrow">Analysis details</p><h3 className="mt-1 text-base font-semibold">Measured column statistics</h3></div></div><div className="overflow-x-auto"><table className="w-full min-w-[700px] text-left"><thead><tr>{['Column','Type','Missing','Distinct','Mean','Median','Min / Max','IQR outliers'].map((head) => <th className="table-head" key={head}>{head}</th>)}</tr></thead><tbody>{activeMetrics?.columnAnalysis.map((column) => <tr className="table-row" key={column.name}><td className="table-cell text-foreground">{column.name}</td><td className="table-cell">{column.type}</td><td className="table-cell">{column.missing}</td><td className="table-cell">{column.distinct}</td><td className="table-cell">{column.mean ?? '—'}</td><td className="table-cell">{column.median ?? '—'}</td><td className="table-cell">{column.min === undefined ? '—' : `${column.min} / ${column.max}`}</td><td className="table-cell">{column.outliers ?? '—'}</td></tr>)}</tbody></table></div></section>}
-              {activeNav === 'Versions' && <div className="panel mt-5 p-5"><p className="eyebrow">In-memory versions</p><div className="mt-4 grid gap-3 sm:grid-cols-2"><VersionCard title="Source dataset" details={`${formatNumber(originalMetrics?.rows ?? 0)} rows · immutable uploaded copy`} active={!cleanedRows} /><VersionCard title="Cleaned working copy" details={cleanedRows ? `${formatNumber(cleanedRows.length)} rows · current session` : 'Not created yet'} active={Boolean(cleanedRows)} /></div></div>}
+              {activeNav === 'Versions' && <div className="panel mt-5 p-5"><div className="flex items-center justify-between"><div><p className="eyebrow">In-memory versions</p><p className="mt-1 text-xs text-muted-foreground">Restore the original or any approved cleaning result.</p></div><button className="button-secondary" disabled={versions.length < 2} onClick={() => versions.length > 1 && restoreVersion(versions[versions.length - 2])}><RefreshCw className="size-3.5" />Undo latest</button></div><div className="mt-4 grid gap-3">{versions.map((version, index) => <div key={`${version.label}-${index}`} className="flex flex-col gap-3 rounded-lg border border-border bg-muted/20 p-4 sm:flex-row sm:items-center"><div className="min-w-0 flex-1"><div className="flex items-center gap-2"><strong className="text-xs">{version.label}</strong>{(version.source ? !cleanedRows : cleanedRows === version.rows || index === versions.length - 1) && <span className="status-pill">Saved version</span>}</div><p className="mt-1 text-xs text-muted-foreground">{version.summary} · {formatNumber(version.rows.length)} rows</p></div><button className="button-secondary" onClick={() => restoreVersion(version)}><History className="size-3.5" />Restore</button></div>)}</div></div>}
               {activeNav === 'Reports' && <div className="panel mt-5 flex flex-col gap-4 p-5 sm:flex-row sm:items-center sm:justify-between"><div><p className="eyebrow">Cleaning report</p><p className="mt-2 text-sm">Export JSON with original metrics, enabled operations, cleaning counts and final metrics.</p></div><button className="button-primary" onClick={exportReport} disabled={!cleanedRows}><ArrowDownToLine className="size-4" />Download report</button></div>}
-              {activeNav === 'Activity log' && <div className="panel mt-5 p-5"><p className="eyebrow">This session</p><div className="mt-4 timeline-item"><div className="timeline-dot text-cyan"><CheckCircle2 className="size-3" /></div><div><p className="text-xs font-medium">{cleanedRows ? 'Cleaning operations applied' : 'Dataset profiled'}</p><p className="mt-1 text-[10px] text-muted-foreground">{dataset?.fileName} · {formatNumber(currentMetrics?.rows ?? 0)} rows currently in the working view</p></div></div></div>}
+              {activeNav === 'Activity log' && <div className="panel mt-5 p-5"><p className="eyebrow">This session</p><div className="mt-4">{activityLog.map((entry, index) => <div key={`${entry}-${index}`} className="timeline-item"><div className="timeline-dot text-cyan"><CheckCircle2 className="size-3" /></div><div><p className="text-xs font-medium">{entry}</p><p className="mt-1 text-[10px] text-muted-foreground">{dataset?.fileName} · browser-session event</p></div></div>)}</div></div>}
             </>}
           </div>
         </section>
@@ -193,11 +232,19 @@ export default function Page() {
   )
 }
 
+function getOperationSummaries(options: CleaningOptions) {
+  const summaries: string[] = []
+  Object.entries(options.columns).forEach(([column, config]) => {
+    if (!config.enabled) return
+    if (config.missing !== 'leave') summaries.push(`${column}: ${config.missing} missing values`)
+    if (config.outlierEnabled && config.outlierAction !== 'leave') summaries.push(`${column}: ${config.outlierMethod} outliers → ${config.outlierAction}`)
+  })
+  if (options.duplicates.enabled) summaries.push(`Duplicates: keep ${options.duplicates.keep} by ${options.duplicates.columns.join(', ') || 'no columns selected'}`)
+  return summaries
+}
+
 function Metric({ label, value }: { label: string; value: string }) {
   return <div><p className="text-xs text-muted-foreground">{label}</p><p className="mt-1 font-mono text-lg font-semibold tracking-tight">{value}</p></div>
-}
-function VersionCard({ title, details, active }: { title: string; details: string; active: boolean }) {
-  return <div className="rounded-lg border border-border bg-muted/20 p-4"><div className="flex items-center justify-between"><strong className="text-xs">{title}</strong>{active && <span className="status-pill">Current</span>}</div><p className="mt-2 text-xs text-muted-foreground">{details}</p></div>
 }
 function Issue({ label, count, color, total }: { label: string; count: number; color: string; total: number }) {
   const percent = total ? Math.round((count / total) * 100) : 0

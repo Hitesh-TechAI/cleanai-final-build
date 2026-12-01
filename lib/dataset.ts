@@ -28,11 +28,36 @@ export type DatasetMetrics = {
   score: number
   columnAnalysis: ColumnAnalysis[]
 }
-export type CleaningOptions = { fillMissing: boolean; removeDuplicates: boolean; outlierMode: 'none' | 'cap' | 'remove' }
-export type CleaningResult = { rows: DatasetRow[]; missingResolved: number; duplicatesRemoved: number; outliersTreated: number }
+export type CleaningMode = 'automatic' | 'manual' | 'hybrid'
+export type MissingStrategy = 'median' | 'mean' | 'mode' | 'custom' | 'forward' | 'backward' | 'interpolate' | 'drop-rows' | 'leave'
+export type OutlierMethod = 'iqr' | 'zscore'
+export type OutlierAction = 'cap' | 'remove' | 'median' | 'leave'
+export type ColumnCleaningConfig = {
+  enabled: boolean
+  missing: MissingStrategy
+  customValue: string
+  outlierEnabled: boolean
+  outlierMethod: OutlierMethod
+  iqrMultiplier: number
+  zscoreThreshold: number
+  outlierAction: OutlierAction
+}
+export type CleaningOptions = {
+  mode: CleaningMode
+  columns: Record<string, ColumnCleaningConfig>
+  duplicates: { enabled: boolean; columns: string[]; keep: 'first' | 'last' }
+}
+export type CleaningResult = {
+  rows: DatasetRow[]
+  missingResolved: number
+  duplicatesRemoved: number
+  outliersTreated: number
+  modifiedCells: number
+  rowsRemoved: number
+}
 
 const isMissing = (value: CellValue | undefined) => value === null || value === undefined || (typeof value === 'string' && value.trim() === '')
-const numberValue = (value: CellValue) => typeof value === 'number' && Number.isFinite(value) ? value : typeof value === 'string' && value.trim() !== '' && Number.isFinite(Number(value)) ? Number(value) : null
+const numberValue = (value: CellValue | undefined) => typeof value === 'number' && Number.isFinite(value) ? value : typeof value === 'string' && value.trim() !== '' && Number.isFinite(Number(value)) ? Number(value) : null
 const round = (value: number) => Math.round(value * 100) / 100
 
 function normalizeRows(rows: Record<string, unknown>[]): { columns: string[]; rows: DatasetRow[] } {
@@ -59,17 +84,14 @@ export async function parseDataset(file: File): Promise<Dataset> {
   const extension = file.name.split('.').pop()?.toLowerCase()
   if (!['csv', 'xlsx', 'xls'].includes(extension ?? '')) throw new Error('Choose a CSV, XLSX, or XLS file.')
   if (file.size === 0) throw new Error('This file is empty. Choose a dataset with a header row and data.')
-
   let sourceRows: Record<string, unknown>[]
   if (extension === 'csv') {
-    const text = await file.text()
-    const parsed = Papa.parse<Record<string, unknown>>(text, { header: true, skipEmptyLines: 'greedy', dynamicTyping: false })
+    const parsed = Papa.parse<Record<string, unknown>>(await file.text(), { header: true, skipEmptyLines: 'greedy', dynamicTyping: false })
     const fatal = parsed.errors.find((error) => error.type === 'Delimiter' || error.code === 'TooManyFields' || error.code === 'TooFewFields')
     if (fatal && parsed.data.length === 0) throw new Error(`Could not parse CSV: ${fatal.message}`)
     sourceRows = parsed.data.filter((row) => Object.values(row).some((value) => !isMissing(value as CellValue)))
   } else {
-    const buffer = await file.arrayBuffer()
-    const workbook = XLSX.read(buffer, { type: 'array', cellDates: true })
+    const workbook = XLSX.read(await file.arrayBuffer(), { type: 'array', cellDates: true })
     const firstSheet = workbook.SheetNames[0]
     if (!firstSheet) throw new Error('The workbook has no worksheets.')
     sourceRows = XLSX.utils.sheet_to_json<Record<string, unknown>>(workbook.Sheets[firstSheet], { defval: null, raw: true, blankrows: false })
@@ -95,6 +117,7 @@ function quantile(numbers: number[], fraction: number) {
   return sorted[lower] + (sorted[upper] - sorted[lower]) * (position - lower)
 }
 function duplicateCount(rows: DatasetRow[], columns: string[]) {
+  if (!columns.length) return 0
   const seen = new Set<string>()
   let duplicates = 0
   rows.forEach((row) => {
@@ -103,6 +126,49 @@ function duplicateCount(rows: DatasetRow[], columns: string[]) {
     else seen.add(key)
   })
   return duplicates
+}
+function statistics(numbers: number[]) {
+  const mean = numbers.length ? numbers.reduce((sum, value) => sum + value, 0) / numbers.length : null
+  const deviation = mean === null ? 0 : Math.sqrt(numbers.reduce((sum, value) => sum + (value - mean) ** 2, 0) / numbers.length)
+  return { mean, deviation }
+}
+function outlierBounds(numbers: number[], method: OutlierMethod, multiplier: number, threshold: number) {
+  if (!numbers.length) return { lower: -Infinity, upper: Infinity }
+  if (method === 'zscore') {
+    const { mean, deviation } = statistics(numbers)
+    if (mean === null || deviation === 0) return { lower: -Infinity, upper: Infinity }
+    return { lower: mean - threshold * deviation, upper: mean + threshold * deviation }
+  }
+  const q1 = quantile(numbers, 0.25)
+  const q3 = quantile(numbers, 0.75)
+  const range = (q3 - q1) * multiplier
+  return { lower: q1 - range, upper: q3 + range }
+}
+function mode(values: CellValue[]) {
+  const counts = new Map<string, { value: CellValue; count: number }>()
+  values.filter((value) => !isMissing(value)).forEach((value) => {
+    const key = value instanceof Date ? value.toISOString() : String(value)
+    const current = counts.get(key)
+    counts.set(key, { value, count: (current?.count ?? 0) + 1 })
+  })
+  return [...counts.values()].sort((a, b) => b.count - a.count)[0]?.value
+}
+function getMissingReplacement(rows: DatasetRow[], column: string, config: ColumnCleaningConfig): CellValue | undefined {
+  const values = rows.map((row) => row[column])
+  const present = values.filter((value) => !isMissing(value))
+  const numbers = present.map(numberValue).filter((value): value is number => value !== null)
+  if (config.missing === 'mean') return numbers.length ? numbers.reduce((sum, value) => sum + value, 0) / numbers.length : undefined
+  if (config.missing === 'median') return numbers.length ? median(numbers) ?? undefined : undefined
+  if (config.missing === 'mode') return mode(present)
+  if (config.missing === 'custom') {
+    if (config.customValue.trim() === '') return undefined
+    if (numbers.length === present.length && present.length) {
+      const numeric = Number(config.customValue)
+      return Number.isFinite(numeric) ? numeric : undefined
+    }
+    return config.customValue
+  }
+  return undefined
 }
 
 export function analyzeDataset(dataset: Pick<Dataset, 'columns' | 'rows'>): DatasetMetrics {
@@ -116,22 +182,20 @@ export function analyzeDataset(dataset: Pick<Dataset, 'columns' | 'rows'>): Data
     const allNumbers = present.length > 0 && numbers.length === present.length
     const allBooleans = present.length > 0 && present.every((value) => typeof value === 'boolean' || value === 'true' || value === 'false')
     const allDates = present.length > 0 && present.every((value) => value instanceof Date)
-    let type: ColumnAnalysis['type'] = present.length === 0 ? 'empty' : allNumbers ? 'number' : allBooleans ? 'boolean' : allDates ? 'date' : numbers.length > 0 ? 'mixed' : 'text'
+    const type: ColumnAnalysis['type'] = present.length === 0 ? 'empty' : allNumbers ? 'number' : allBooleans ? 'boolean' : allDates ? 'date' : numbers.length > 0 ? 'mixed' : 'text'
     const analysis: ColumnAnalysis = { name, type, missing: values.filter(isMissing).length, distinct: new Set(present.map((value) => value instanceof Date ? value.toISOString() : String(value))).size }
     if (type === 'number') {
       const q1 = quantile(numbers, 0.25)
       const q3 = quantile(numbers, 0.75)
       const iqr = q3 - q1
-      const lowerFence = q1 - 1.5 * iqr
-      const upperFence = q3 + 1.5 * iqr
-      const outlierCount = numbers.filter((value) => value < lowerFence || value > upperFence).length
+      const bounds = outlierBounds(numbers, 'iqr', 1.5, 3)
       analysis.mean = round(numbers.reduce((sum, value) => sum + value, 0) / numbers.length)
       analysis.median = round(median(numbers) ?? 0)
       analysis.min = Math.min(...numbers)
       analysis.max = Math.max(...numbers)
-      analysis.outliers = outlierCount
-      analysis.lowerFence = lowerFence
-      analysis.upperFence = upperFence
+      analysis.outliers = numbers.filter((value) => value < bounds.lower || value > bounds.upper).length
+      analysis.lowerFence = bounds.lower
+      analysis.upperFence = bounds.upper
     }
     return analysis
   })
@@ -143,72 +207,115 @@ export function analyzeDataset(dataset: Pick<Dataset, 'columns' | 'rows'>): Data
   return { rows: rows.length, columns: columns.length, cells, missing, missingPercent: round(missingPercent), duplicates, outliers, score, columnAnalysis }
 }
 
-export function cleanDataset(dataset: Pick<Dataset, 'columns' | 'rows'>, options: CleaningOptions): CleaningResult {
-  const columns = dataset.columns
-  const initialRows = dataset.rows.map((row) => ({ ...row }))
-  let rows = initialRows
-  let missingResolved = 0
-  let outliersTreated = 0
+export function createCleaningOptions(dataset: Pick<Dataset, 'columns' | 'rows'>, modeName: CleaningMode = 'hybrid'): CleaningOptions {
+  const metrics = analyzeDataset(dataset)
+  const columns: Record<string, ColumnCleaningConfig> = {}
+  metrics.columnAnalysis.forEach((analysis) => {
+    columns[analysis.name] = {
+      enabled: true,
+      missing: analysis.type === 'number' ? 'median' : 'mode',
+      customValue: '',
+      outlierEnabled: analysis.type === 'number' && (analysis.outliers ?? 0) > 0,
+      outlierMethod: 'iqr',
+      iqrMultiplier: 1.5,
+      zscoreThreshold: 3,
+      outlierAction: 'cap',
+    }
+  })
+  return { mode: modeName, columns, duplicates: { enabled: metrics.duplicates > 0, columns: [...dataset.columns], keep: 'first' } }
+}
 
-  if (options.fillMissing) {
-    const metrics = analyzeDataset(dataset)
-    for (const column of columns) {
-      const analysis = metrics.columnAnalysis.find((item) => item.name === column)
-      const present = rows.map((row) => row[column]).filter((value) => !isMissing(value))
-      let replacement: CellValue | undefined
-      if (analysis?.type === 'number') {
-        const values = present.map((value) => numberValue(value)).filter((value): value is number => value !== null)
-        replacement = median(values) ?? undefined
-      } else if (analysis?.type === 'text' || analysis?.type === 'boolean' || analysis?.type === 'date') {
-        const counts = new Map<string, { value: CellValue; count: number }>()
-        present.forEach((value) => {
-          const key = value instanceof Date ? value.toISOString() : String(value)
-          const entry = counts.get(key)
-          counts.set(key, { value, count: (entry?.count ?? 0) + 1 })
-        })
-        replacement = [...counts.values()].sort((a, b) => b.count - a.count)[0]?.value
+export function cleanDataset(dataset: Pick<Dataset, 'columns' | 'rows'>, options: CleaningOptions): CleaningResult {
+  let rows = dataset.rows.map((row) => ({ ...row }))
+  let missingResolved = 0
+  let duplicatesRemoved = 0
+  let outliersTreated = 0
+  let modifiedCells = 0
+  const activeConfig = (column: string) => options.columns[column] ?? {
+    enabled: false, missing: 'leave' as MissingStrategy, customValue: '', outlierEnabled: false,
+    outlierMethod: 'iqr' as OutlierMethod, iqrMultiplier: 1.5, zscoreThreshold: 3,
+    outlierAction: 'leave' as OutlierAction,
+  }
+  const toDrop = new Set<number>()
+
+  dataset.columns.forEach((column) => {
+    const config = activeConfig(column)
+    if (!config.enabled || config.missing === 'leave') return
+    if (config.missing === 'drop-rows') {
+      rows.forEach((row, index) => { if (isMissing(row[column])) toDrop.add(index) })
+      return
+    }
+    const initialRows = rows.map((row) => ({ ...row }))
+    const replacement = getMissingReplacement(initialRows, column, config)
+    rows = rows.map((row, index) => {
+      if (!isMissing(row[column])) return row
+      let value = replacement
+      if (config.missing === 'forward') {
+        for (let prior = index - 1; prior >= 0; prior -= 1) if (!isMissing(initialRows[prior][column])) { value = initialRows[prior][column]; break }
+      } else if (config.missing === 'backward') {
+        for (let next = index + 1; next < initialRows.length; next += 1) if (!isMissing(initialRows[next][column])) { value = initialRows[next][column]; break }
+      } else if (config.missing === 'interpolate') {
+        const before = initialRows.slice(0, index).map((item, rowIndex) => ({ rowIndex, value: numberValue(item[column]) })).filter((item): item is { rowIndex: number; value: number } => item.value !== null).pop()
+        const after = initialRows.slice(index + 1).map((item, rowIndex) => ({ rowIndex: index + 1 + rowIndex, value: numberValue(item[column]) })).find((item): item is { rowIndex: number; value: number } => item.value !== null)
+        if (before && after) value = before.value + ((after.value - before.value) * (index - before.rowIndex)) / (after.rowIndex - before.rowIndex)
       }
-      if (replacement !== undefined) rows = rows.map((row) => {
-        if (!isMissing(row[column])) return row
-        missingResolved += 1
-        return { ...row, [column]: replacement! }
+      if (value === undefined || isMissing(value)) return row
+      missingResolved += 1
+      modifiedCells += 1
+      return { ...row, [column]: value }
+    })
+  })
+  if (toDrop.size) rows = rows.filter((_, index) => !toDrop.has(index))
+
+  const outlierRows = new Set<number>()
+  dataset.columns.forEach((column) => {
+    const config = activeConfig(column)
+    if (!config.enabled || !config.outlierEnabled || config.outlierAction === 'leave') return
+    const numeric = rows.map((row) => numberValue(row[column])).filter((value): value is number => value !== null)
+    const bounds = outlierBounds(numeric, config.outlierMethod, Math.max(0, config.iqrMultiplier), Math.max(0, config.zscoreThreshold))
+    const replacement = median(numeric)
+    rows.forEach((row, index) => {
+      const value = numberValue(row[column])
+      if (value === null || (value >= bounds.lower && value <= bounds.upper)) return
+      if (config.outlierAction === 'remove') outlierRows.add(index)
+      else if (config.outlierAction === 'median' && replacement !== null) {
+        rows[index] = { ...row, [column]: replacement }
+        outliersTreated += 1
+        modifiedCells += 1
+      } else if (config.outlierAction === 'cap') {
+        const capped = Math.min(bounds.upper, Math.max(bounds.lower, value))
+        rows[index] = { ...row, [column]: capped }
+        outliersTreated += 1
+        modifiedCells += 1
+      }
+    })
+  })
+  if (outlierRows.size) {
+    outliersTreated += outlierRows.size
+    rows = rows.filter((_, index) => !outlierRows.has(index))
+  }
+
+  const duplicateColumns = options.duplicates.columns.filter((column) => dataset.columns.includes(column))
+  if (options.duplicates.enabled && duplicateColumns.length) {
+    const seen = new Set<string>()
+    if (options.duplicates.keep === 'first') {
+      rows = rows.filter((row) => {
+        const key = JSON.stringify(duplicateColumns.map((column) => row[column] instanceof Date ? (row[column] as Date).toISOString() : row[column] ?? null))
+        if (seen.has(key)) { duplicatesRemoved += 1; return false }
+        seen.add(key)
+        return true
       })
+    } else {
+      const kept = new Set<string>()
+      rows = rows.reverse().filter((row) => {
+        const key = JSON.stringify(duplicateColumns.map((column) => row[column] instanceof Date ? (row[column] as Date).toISOString() : row[column] ?? null))
+        if (kept.has(key)) { duplicatesRemoved += 1; return false }
+        kept.add(key)
+        return true
+      }).reverse()
     }
   }
-
-  const metrics = analyzeDataset(dataset)
-  const outlierColumns = metrics.columnAnalysis.filter((item) => item.type === 'number' && (item.outliers ?? 0) > 0)
-  if (options.outlierMode === 'cap') {
-    rows = rows.map((row) => {
-      const updated = { ...row }
-      outlierColumns.forEach((column) => {
-        const value = numberValue(updated[column.name])
-        if (value === null) return
-        const capped = Math.min(column.upperFence ?? value, Math.max(column.lowerFence ?? value, value))
-        if (capped !== value) { updated[column.name] = capped; outliersTreated += 1 }
-      })
-      return updated
-    })
-  } else if (options.outlierMode === 'remove') {
-    const before = rows.length
-    rows = rows.filter((row) => !outlierColumns.some((column) => {
-      const value = numberValue(row[column.name])
-      return value !== null && (value < (column.lowerFence ?? -Infinity) || value > (column.upperFence ?? Infinity))
-    }))
-    outliersTreated = before - rows.length
-  }
-
-  let duplicatesRemoved = 0
-  if (options.removeDuplicates) {
-    const seen = new Set<string>()
-    rows = rows.filter((row) => {
-      const key = JSON.stringify(columns.map((column) => row[column] instanceof Date ? (row[column] as Date).toISOString() : row[column] ?? null))
-      if (seen.has(key)) { duplicatesRemoved += 1; return false }
-      seen.add(key)
-      return true
-    })
-  }
-  return { rows, missingResolved, duplicatesRemoved, outliersTreated }
+  return { rows, missingResolved, duplicatesRemoved, outliersTreated, modifiedCells, rowsRemoved: toDrop.size + outlierRows.size }
 }
 
 export function exportCsv(dataset: Pick<Dataset, 'columns' | 'rows'>) {
