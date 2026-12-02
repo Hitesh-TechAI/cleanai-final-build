@@ -167,18 +167,48 @@ export default function Page() {
   }
   const exportReport = () => {
     if (!dataset || !originalMetrics || !currentMetrics) return
-    const report = {
-      report: 'CleanAI dataset cleaning report', generatedAt: new Date().toISOString(), fileName: dataset.fileName,
-      originalMetrics,
-      selectedCleaningMode: options.mode,
-      cleaningOperations: cleanedRows ? options : null,
-      results: cleaningStats,
-      finalMetrics: currentMetrics,
-      versions: versions.map(({ label, summary }) => ({ label, summary })),
-      activityLog,
-    }
-    downloadFile(new Blob([JSON.stringify(report, null, 2)], { type: 'application/json' }), `${dataset.fileName.replace(/\.[^.]+$/, '')}_cleaning_report.json`)
-    notify('Cleaning report downloaded')
+    const report = [
+      'CLEANAI DATASET CLEANING REPORT',
+      `Generated: ${new Date().toLocaleString()}`,
+      `Dataset: ${dataset.fileName}`,
+      '',
+      'ORIGINAL DATASET',
+      `Rows: ${formatNumber(originalMetrics.rows)}`,
+      `Columns: ${formatNumber(originalMetrics.columns)}`,
+      `Quality score: ${originalMetrics.score}/100`,
+      `Missing cells: ${formatNumber(originalMetrics.missing)}`,
+      `Duplicate rows: ${formatNumber(originalMetrics.duplicates)}`,
+      `Outlier values: ${formatNumber(originalMetrics.outliers)}`,
+      '',
+      'CLEANING OPERATIONS',
+      `Mode: ${options.mode}`,
+      ...(cleanedRows ? [`Operations and settings: ${JSON.stringify(options, null, 2)}`] : ['No cleaning operations applied.']),
+      '',
+      'RESULTS',
+      `Modified cells: ${formatNumber(cleaningStats?.modifiedCells ?? 0)}`,
+      `Missing values resolved: ${formatNumber(cleaningStats?.missingResolved ?? 0)}`,
+      `Duplicates removed: ${formatNumber(cleaningStats?.duplicatesRemoved ?? 0)}`,
+      `Outliers treated: ${formatNumber(cleaningStats?.outliersTreated ?? 0)}`,
+      `Rows removed: ${formatNumber(cleaningStats?.rowsRemoved ?? 0)}`,
+      '',
+      'FINAL DATASET',
+      `Rows: ${formatNumber(currentMetrics.rows)}`,
+      `Columns: ${formatNumber(currentMetrics.columns)}`,
+      `Quality score: ${currentMetrics.score}/100`,
+      `Missing cells: ${formatNumber(currentMetrics.missing)}`,
+      `Duplicate rows: ${formatNumber(currentMetrics.duplicates)}`,
+      `Outlier values: ${formatNumber(currentMetrics.outliers)}`,
+      '',
+      'VERSION HISTORY',
+      ...(versions.length ? versions.map(({ label, summary }) => `- ${label}: ${summary}`) : ['No saved versions.']),
+      '',
+      'ACTIVITY LOG',
+      ...(activityLog.length ? activityLog.map((entry) => `- ${entry}`) : ['No activity recorded.']),
+      '',
+      'Generated locally by CleanAI. Dataset contents are not included in this report.',
+    ].join('\n')
+    downloadFile(new Blob([report], { type: 'text/plain;charset=utf-8' }), `${dataset.fileName.replace(/\.[^.]+$/, '')}_cleaning_report.txt`)
+    notify('Text report downloaded')
   }
 
   const activeMetrics = currentMetrics
@@ -189,7 +219,7 @@ export default function Page() {
     Datasets: 'Inspect the active dataset and its actual dimensions.', Explorer: 'Search and inspect rows from the loaded dataset.',
     'AI Analysis': 'Rule-based profiling calculated locally from the uploaded data.', 'Cleaning plans': 'Choose explicit, reversible operations and apply them to a working copy.',
     Versions: 'The uploaded source remains unchanged; cleaning creates a separate in-memory result.',
-    Reports: 'Download measured before-and-after metrics and applied operations.', 'Activity log': 'Current-session processing events for this browser workspace.',
+    Reports: 'Download a plain-text summary of measured before-and-after metrics and applied operations.', 'Activity log': 'Current-session processing events for this browser workspace.',
   }
 
   return (
@@ -231,7 +261,7 @@ export default function Page() {
 
               {activeNav === 'AI Analysis' && <section className="panel mt-5"><div className="panel-header"><div><p className="eyebrow">Analysis details</p><h3 className="mt-1 text-base font-semibold">Measured column statistics</h3></div></div><div className="overflow-x-auto"><table className="w-full min-w-[700px] text-left"><thead><tr>{['Column','Type','Missing','Distinct','Mean','Median','Min / Max','IQR outliers'].map((head) => <th className="table-head" key={head}>{head}</th>)}</tr></thead><tbody>{activeMetrics?.columnAnalysis.map((column) => <tr className="table-row" key={column.name}><td className="table-cell text-foreground">{column.name}</td><td className="table-cell">{column.type}</td><td className="table-cell">{column.missing}</td><td className="table-cell">{column.distinct}</td><td className="table-cell">{column.mean ?? '—'}</td><td className="table-cell">{column.median ?? '—'}</td><td className="table-cell">{column.min === undefined ? '—' : `${column.min} / ${column.max}`}</td><td className="table-cell">{column.outliers ?? '—'}</td></tr>)}</tbody></table></div></section>}
               {activeNav === 'Versions' && <div className="panel mt-5 p-5"><div className="flex items-center justify-between"><div><p className="eyebrow">In-memory versions</p><p className="mt-1 text-xs text-muted-foreground">Restore the original or any approved cleaning result.</p></div><button className="button-secondary" disabled={versions.length < 2} onClick={() => versions.length > 1 && restoreVersion(versions[versions.length - 2])}><RefreshCw className="size-3.5" />Undo latest</button></div><div className="mt-4 grid gap-3">{versions.map((version, index) => <div key={`${version.label}-${index}`} className="flex flex-col gap-3 rounded-lg border border-border bg-muted/20 p-4 sm:flex-row sm:items-center"><div className="min-w-0 flex-1"><div className="flex items-center gap-2"><strong className="text-xs">{version.label}</strong>{(version.source ? !cleanedRows : cleanedRows === version.rows || index === versions.length - 1) && <span className="status-pill">Saved version</span>}</div><p className="mt-1 text-xs text-muted-foreground">{version.summary} · {formatNumber(version.rows.length)} rows</p></div><button className="button-secondary" onClick={() => restoreVersion(version)}><History className="size-3.5" />Restore</button></div>)}</div></div>}
-              {activeNav === 'Reports' && <div className="panel mt-5 flex flex-col gap-4 p-5 sm:flex-row sm:items-center sm:justify-between"><div><p className="eyebrow">Cleaning report</p><p className="mt-2 text-sm">Export JSON with original metrics, enabled operations, cleaning counts and final metrics.</p></div><button className="button-primary" onClick={exportReport} disabled={!cleanedRows}><ArrowDownToLine className="size-4" />Download report</button></div>}
+              {activeNav === 'Reports' && <div className="panel mt-5 flex flex-col gap-4 p-5 sm:flex-row sm:items-center sm:justify-between"><div><p className="eyebrow">Cleaning report</p><p className="mt-2 text-sm">Export a plain-text report with original metrics, cleaning operations, results and final metrics.</p></div><button className="button-primary" onClick={exportReport} disabled={!cleanedRows}><ArrowDownToLine className="size-4" />Download report</button></div>}
               {activeNav === 'Activity log' && <div className="panel mt-5 p-5"><p className="eyebrow">This session</p><div className="mt-4">{activityLog.map((entry, index) => <div key={`${entry}-${index}`} className="timeline-item"><div className="timeline-dot text-cyan"><CheckCircle2 className="size-3" /></div><div><p className="text-xs font-medium">{entry}</p><p className="mt-1 text-[10px] text-muted-foreground">{dataset?.fileName} · browser-session event</p></div></div>)}</div></div>}
             </>}
           </div>
